@@ -13,6 +13,10 @@ reservoir simulation runs without touching the GUI.
   `ri_summary_values`.
 - **Drive the view.** `ri_open`, `ri_create_view`, `ri_set_time_step`, `ri_set_cell_result`,
   `ri_summary_plot`, and `ri_execute_command` for anything else in ResInsight's command API.
+- **Build sector models around wells.** `ri_create_approximate_well_path` makes a well path
+  (with MSW segments, laterals and valves) from a simulation well, `ri_create_well_lgr` refines
+  the grid around it with amalgamated LGRs, and `ri_create_sector_model` exports a USEFLUX sector
+  model around it: FLUXNUM region, FLUX file from `make_flux`, and the sector deck with the LGRs.
 - **Render pictures of a run.** `ri_render` starts a private ResInsight, writes PNGs (properties
   at chosen steps, IJK slices, camera presets, summary plots), closes it and returns the images
   inline. The same renderer is a command-line tool, `render.py`.
@@ -88,8 +92,10 @@ Claude Code's sandbox confines only its Bash tool. MCP servers, and the ResInsig
 `ri_render` starts, run outside it, and permission rules such as `Read(...)` do not apply to
 MCP tools either. With `RESINSIGHT_LIVE_ALLOWED_DIRS` set, the server enforces the limit itself:
 
-- every path given to `ri_open`, `ri_render` (case, `out`, `template`) and every file or folder
-  argument of `ri_execute_command` must be absolute and resolve, after following symlinks,
+- every path given to `ri_open`, `ri_render` (case, `out`, `template`),
+  `ri_create_approximate_well_path` (`export_folder`) and `ri_create_sector_model`
+  (`export_folder`, which is then required, `deck_file`, `make_flux_executable`) and every file or
+  folder argument of `ri_execute_command` must be absolute and resolve, after following symlinks,
   inside one of the directories;
 - exports that write to ResInsight's global export folder are refused until `setExportFolder`
   has been called with an allowed directory, and `saveProject` needs an explicit `filePath`;

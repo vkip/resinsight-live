@@ -683,6 +683,209 @@ def ri_set_cell_result(
     return _dumps(_view_state(_view(view.id)))
 
 
+def _sim_well(well_name: str, view_id: int = -1):
+    """The simulation well of that name in a 3D view."""
+    view = _view(view_id)
+    case = view.case()
+    for well in case.simulation_wells():
+        if well.name == well_name:
+            return view, case, well
+    raise ValueError(f"no simulation well {well_name!r} (wells: {[w.name for w in case.simulation_wells()]})")
+
+
+@mcp.tool()
+@_guard
+def ri_select_well(well_name: str, view_id: int = -1) -> str:
+    """Select a simulation well in the project tree, as a click on it would (e.g. before using its menu)."""
+    _, _, well = _sim_well(well_name, view_id)
+    well.select()
+    return _dumps({"selected": well_name})
+
+
+@mcp.tool()
+@_guard
+def ri_create_approximate_well_path(
+    well_name: str,
+    time_step: int = -1,
+    use_multi_segment_data: bool = True,
+    export_folder: str = "",
+    view_id: int = -1,
+) -> str:
+    """Create the well path SIM_<well> through the cells a simulation well connects to: straight in
+    each cell and through the common faces of consecutive cells, with one perforation per connection
+    whose length reproduces the simulated connection factor. time_step -1 uses the last time step
+    where the well has connections. For multi-segment wells (use_multi_segment_data), the restart
+    segment data is reconstructed too: the measured depths of the path are the lengths along the
+    tubing, and the well path gets the MSW settings (top segment, tubing diameter, roughness,
+    pressure drop) and a valve per connection on a WSEGVALV/WSEGAICD/WSEGSICD segment (device
+    strengths include the flow scaling factors), so that a completion export gives WELSEGS/COMPSEGS/
+    WSEGVALV/WSEGAICD/WSEGSICD close to the simulated ones. Each lateral branch with connections
+    becomes a well path lateral 'SIM_<well> L<branch>' tied in to its parent branch, exported as a
+    branch of the same well. Device settings that change with time are not reconstructed. With
+    export_folder, the completion data is exported there."""
+    from rips.generated.generated_classes import Perforation, WellPathValve
+
+    _, case, _ = _sim_well(well_name, view_id)
+    well_path = case.create_approximate_well_path(
+        well_name=well_name, time_step=time_step, use_multi_segment_data=use_multi_segment_data
+    )
+    perforations = well_path.descendants(Perforation)
+    result = {
+        "well_path": well_path.name,
+        "perforations": len(perforations),
+        "measured_depths": [
+            round(min(p.start_measured_depth for p in perforations), 2),
+            round(max(p.end_measured_depth for p in perforations), 2),
+        ]
+        if perforations
+        else [],
+        "valves": len([v for v in well_path.descendants(WellPathValve) if v.name]),
+    }
+    laterals = [
+        w for w in _inst().project.well_paths() if w.name.startswith(well_path.name + " L")
+    ]
+    if laterals:
+        result["laterals"] = [
+            {
+                "well_path": lateral.name,
+                "perforations": len(lateral.descendants(Perforation)),
+                "valves": len([v for v in lateral.descendants(WellPathValve) if v.name]),
+            }
+            for lateral in laterals
+        ]
+    if export_folder:
+        _check_path(export_folder, "ri_create_approximate_well_path export_folder")
+        case.export_completions(
+            well_paths=[well_path],
+            time_step=0,
+            export_folder=export_folder,
+            file_split="SPLIT_ON_WELL",
+            include_msw=True,
+        )
+        result["exported"] = sorted(os.listdir(export_folder))
+    return _dumps(result)
+
+
+@mcp.tool()
+@_guard
+def ri_create_well_lgr(
+    well_name: str,
+    refinement: int = 3,
+    layers: int = 3,
+    refinement_z: int = 1,
+    layers_z: int = 1,
+    refinement_x: int = 0,
+    layers_x: int = 0,
+    refinement_y: int = 0,
+    layers_y: int = 0,
+    time_step: int = -1,
+    lgr_name: str = "",
+    view_id: int = -1,
+) -> str:
+    """Create Well Refinements (Create Well LGR): the approximate well path of a simulation well, and
+    amalgamated LGRs around its perforated part. The cells along the path are refined
+    refinement*layers times in X and Y, the ring of cells around them refinement*(layers-1) times,
+    and so on; in Z likewise in layers above and below (default: no vertical refinement).
+    refinement_x/layers_x and refinement_y/layers_y override X and Y separately when not 0.
+    Shown as a 'Well Refinements' region of the view; earlier ones of the well are replaced."""
+    view, _, _ = _sim_well(well_name, view_id)
+    region = view.create_well_refinement(
+        well_name=well_name,
+        time_step=time_step,
+        lgr_name=lgr_name,
+        lateral_refinement=refinement,
+        lateral_layers=layers,
+        refinement_x=refinement_x,
+        layers_x=layers_x,
+        refinement_y=refinement_y,
+        layers_y=layers_y,
+        refinement_z=refinement_z,
+        layers_z=layers_z,
+    )
+    values = list(region.boxes)
+    factors: Dict[str, int] = {}
+    cells = 0
+    for n in range(0, len(values) - 8, 9):
+        lo, hi, f = values[n : n + 3], values[n + 3 : n + 6], values[n + 6 : n + 9]
+        hosts = (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1)
+        key = "x".join(str(v) for v in f)
+        factors[key] = factors.get(key, 0) + hosts
+        cells += hosts * f[0] * f[1] * f[2]
+    return _dumps(
+        {
+            "well": well_name,
+            "lgrs": len(values) // 9,
+            "refined_cells": cells,
+            "host_cells_per_refinement": factors,
+            "note": "The LGRs are temporary LGRs of the case, exported with CARFIN and AMALGAM.",
+        }
+    )
+
+
+@mcp.tool()
+@_guard
+def ri_create_sector_model(
+    well_name: str,
+    export_folder: str = "",
+    deck_file: str = "",
+    make_flux_executable: str = "",
+    margin_cells: int = 3,
+    well_padding_cells: int = 2,
+    lgr_padding_cells: int = 2,
+    run_make_flux: bool = True,
+    view_id: int = -1,
+) -> str:
+    """Create a sector model around a simulation well for an OPM Flow run with USEFLUX (Create
+    Sector Model on a simulation well). The sector is the main grid cells within margin_cells of
+    the well's connections laterally, over all layers, enlarged by well_padding_cells around any
+    other well its boundary would cut. It is shown as a polygon filter 'Sector <well>' in the view
+    and written as a FLUXNUM region; make_flux builds the FLUX boundary file from the case's run,
+    recording the parent's ACTIONX triggers for replay; and the deck is copied with USEFLUX,
+    FLUXTYPE and FLUXREG added, numerical aquifers outside the sector removed, and only the
+    include files that change rewritten. If the well has Well LGRs (ri_create_well_lgr) they are
+    added to the sector deck as CARFIN/AMALGAM, lgr_padding_cells inside the sector boundary.
+    Defaults: export_folder 'sector_<well>' next to the grid file; deck_file the DATA file next to
+    the grid file; make_flux next to the OPM Flow executable of ResInsight's preferences, else in
+    PATH. Run the sector with: flow <deck_file> from the export folder."""
+    if _allowed_dirs() and not export_folder:
+        raise PermissionError(
+            "ri_create_sector_model: give export_folder when RESINSIGHT_LIVE_ALLOWED_DIRS is set"
+        )
+    for path, what in (
+        (export_folder, "export_folder"),
+        (deck_file, "deck_file"),
+        (make_flux_executable, "make_flux_executable"),
+    ):
+        if path:
+            _check_path(path, f"ri_create_sector_model {what}")
+
+    view, _, _ = _sim_well(well_name, view_id)
+    res = view.create_sector_model_for_well(
+        well_name=well_name,
+        export_folder=export_folder,
+        deck_file=deck_file,
+        make_flux_executable=make_flux_executable,
+        margin_cells=margin_cells,
+        well_padding_cells=well_padding_cells,
+        lgr_padding_cells=lgr_padding_cells,
+        run_make_flux=run_make_flux,
+    )
+    lgrs = [n for n in res.lgr_name.split(",") if n]
+    return _dumps(
+        {
+            "well": well_name,
+            "deck_file": res.deck_file,
+            "flux_file": res.flux_file if run_make_flux else "",
+            "fluxnum_file": res.fluxnum_file,
+            "cells": res.cell_count,
+            "active_cells": res.active_cell_count,
+            "wells": list(res.wells),
+            "lgrs": len(lgrs),
+            "warnings": list(res.warnings),
+        }
+    )
+
+
 def _run_info(path: str) -> Optional[Dict[str, Any]]:
     """The run.json (opm-agentic provenance) of a run directory or of the dir holding path."""
     p = Path(path).expanduser()
