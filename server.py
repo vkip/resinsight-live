@@ -79,9 +79,14 @@ def _case_with_selection(case_id: int = -1):
     return _case(case_id)
 
 
+def _views():
+    """The 3D views of the project; plot windows are views too, but have no case."""
+    return [v for v in _project().views() if hasattr(v, "case")]
+
+
 def _view(view_id: int = -1):
     proj = _project()
-    views = proj.views()
+    views = _views()
     if not views:
         raise ValueError("no 3D view open in ResInsight; use ri_create_view")
     if view_id < 0:
@@ -294,7 +299,7 @@ def _snapshot_state() -> Dict[str, Any]:
         "time": time.time(),
         "project": getattr(proj, "project_file_path", None) or "",
         "cases": cases,
-        "views": {str(v.id): _view_state(v) for v in proj.views()},
+        "views": {str(v.id): _view_state(v) for v in _views()},
         "plots": {str(p.id): type(p).__name__ for p in proj.plots()},
     }
 
@@ -381,7 +386,7 @@ def ri_status(port: int = 0) -> str:
             ],
             "views": [
                 {"id": v.id, "case_id": getattr(v.case(), "id", None), "type": type(v).__name__}
-                for v in proj.views()
+                for v in _views()
             ],
             "plots": [{"id": p.id, "type": type(p).__name__} for p in proj.plots()],
         }
@@ -416,7 +421,7 @@ def ri_overview() -> str:
         {
             "project_file": getattr(proj, "project_file_path", ""),
             "cases": cases,
-            "views": [_view_state(v) for v in proj.views()],
+            "views": [_view_state(v) for v in _views()],
             "well_paths": [getattr(w, "name", "") for w in proj.well_paths()],
         }
     )
@@ -469,7 +474,7 @@ def ri_selected_cells(case_id: int = -1, with_values: bool = True) -> str:
     }
     if with_values and cells:
         view = None
-        for v in _project().views():
+        for v in _views():
             try:
                 if v.case().id == case.id:
                     view = v
@@ -500,7 +505,7 @@ def ri_picked_cell_report(case_id: int = -1, properties: Optional[List[str]] = N
     sel = case.selected_cells()
     if not sel:
         return "No cell is picked in the 3D view — click a cell in ResInsight first."
-    view = next((v for v in _project().views() if v.case().id == case.id), None)
+    view = next((v for v in _views() if v.case().id == case.id), None)
     step = getattr(view, "current_time_step", 0) if view else 0
     steps = case.time_steps()
     d = steps[step] if step < len(steps) else None
