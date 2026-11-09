@@ -178,7 +178,16 @@ def move_export(tmp: Path, dest: Path) -> Path:
     return dest
 
 
-def render_views(case, props, steps_spec, zscale, camera, label, out: Path, tmp: Path) -> list[Path]:
+def snapshot(obj, tmp: Path, size) -> None:
+    # ResInsight >= 2026.11 ignores setMainWindowSize; the size must be given to the export itself,
+    # and a plot page in a hidden private instance exports nothing without one.
+    try:
+        obj.export_snapshot(export_folder=str(tmp), width=size[0], height=size[1])
+    except TypeError:  # older rips without width/height
+        obj.export_snapshot(export_folder=str(tmp))
+
+
+def render_views(case, props, steps_spec, zscale, camera, label, out: Path, tmp: Path, size) -> list[Path]:
     written = []
     times = case.time_steps()
     views = case.views()
@@ -201,7 +210,7 @@ def render_views(case, props, steps_spec, zscale, camera, label, out: Path, tmp:
                 d = times[step]
                 tag = f"_view{vi}" if len(views) > 1 else ""
                 name = f"{case.name}{tag}{label}_{prop}_step{step:03d}_{d.year:04d}-{d.month:02d}-{d.day:02d}.png"
-                view.export_snapshot(export_folder=str(tmp))
+                snapshot(view, tmp, size)
                 written.append(move_export(tmp, out / name))
     return written
 
@@ -216,7 +225,7 @@ def summary_case(proj, grid: Path):
     return proj.import_summary_case(str(header))
 
 
-def render_summary(proj, grid: Path, vectors, out: Path, tmp: Path) -> list[Path]:
+def render_summary(proj, grid: Path, vectors, out: Path, tmp: Path, size) -> list[Path]:
     sc = summary_case(proj, grid)
     available = set(sc.available_addresses().values)
     coll = proj.descendants(rips.SummaryPlotCollection)[0]
@@ -236,7 +245,7 @@ def render_summary(proj, grid: Path, vectors, out: Path, tmp: Path) -> list[Path
             page.number_of_columns = classes.NumberOfColumns._1
             page.rows_per_page = classes.RowsPerPage._1
             page.update()
-        page.export_snapshot(export_folder=str(tmp))
+        snapshot(page, tmp, size)
         written.append(move_export(tmp, out / f"{grid.stem}_{vec.replace(':', '_')}.png"))
     return written
 
@@ -333,10 +342,10 @@ def render(
         props = [p.strip() for p in properties.split(",") if p.strip()]
         if not props and not template:
             props = ["PRESSURE"]
-        written = render_views(case, props, steps, zscale, camera, label, out_dir, tmp)
+        written = render_views(case, props, steps, zscale, camera, label, out_dir, tmp, (w, h))
         vecs = [v.strip() for v in vectors.split(",") if v.strip()]
         if vecs:
-            written += render_summary(proj, grid, vecs, out_dir, tmp)
+            written += render_summary(proj, grid, vecs, out_dir, tmp, (w, h))
         shutil.rmtree(tmp, ignore_errors=True)
         return written
     finally:

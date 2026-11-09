@@ -533,11 +533,17 @@ def ri_picked_cell_report(case_id: int = -1, properties: Optional[List[str]] = N
 
 @mcp.tool()
 @_guard
-def ri_snapshot(view_id: int = -1) -> Image:
-    """Export a PNG snapshot of a 3D view and return it, so the session can see the model."""
+def ri_snapshot(view_id: int = -1, width: int = 1600, height: int = 1000) -> Image:
+    """Export a PNG snapshot of a 3D view and return it, so the session can see the model.
+
+    width/height set the image size (-1 for the on-screen size of the view).
+    """
     view = _view(view_id)
     folder = tempfile.mkdtemp(prefix="ri_mcp_snap_")
-    view.export_snapshot(prefix="view", export_folder=folder)
+    try:
+        view.export_snapshot(prefix="view", export_folder=folder, width=width, height=height)
+    except TypeError:  # older rips without width/height
+        view.export_snapshot(prefix="view", export_folder=folder)
     files = sorted(glob.glob(os.path.join(folder, "*.png")), key=os.path.getmtime)
     if not files:
         raise RuntimeError(f"ResInsight wrote no snapshot to {folder}")
