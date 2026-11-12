@@ -783,6 +783,7 @@ def ri_create_well_lgr(
     layers_x: int = 0,
     refinement_y: int = 0,
     layers_y: int = 0,
+    full_column: bool = False,
     time_step: int = -1,
     lgr_name: str = "",
     view_id: int = -1,
@@ -790,7 +791,9 @@ def ri_create_well_lgr(
     """Create Well Refinements (Create Well LGR): the approximate well path of a simulation well, and
     amalgamated LGRs around its perforated part. The cells along the path are refined
     refinement*layers times in X and Y, the ring of cells around them refinement*(layers-1) times,
-    and so on; in Z likewise in layers above and below (default: no vertical refinement).
+    and so on; in Z likewise in layers above and below (default: no vertical refinement). With
+    full_column, every layer of the refined columns that has active cells is refined refinement_z
+    times instead (layers_z is then unused), leaving out runs of inactive layers.
     refinement_x/layers_x and refinement_y/layers_y override X and Y separately when not 0.
     Shown as a 'Well Refinements' region of the view; earlier ones of the well are replaced."""
     view, _, _ = _sim_well(well_name, view_id)
@@ -806,6 +809,7 @@ def ri_create_well_lgr(
         layers_y=layers_y,
         refinement_z=refinement_z,
         layers_z=layers_z,
+        full_column=full_column,
     )
     values = list(region.boxes)
     factors: Dict[str, int] = {}
