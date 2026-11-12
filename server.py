@@ -684,12 +684,17 @@ def ri_set_cell_result(
 
 
 def _sim_well(well_name: str, view_id: int = -1):
-    """The simulation well of that name in a 3D view."""
-    view = _view(view_id)
-    case = view.case()
-    for well in case.simulation_wells():
-        if well.name == well_name:
-            return view, case, well
+    """The simulation well of that name in a 3D view: the given one, or else the first view whose
+    case has the well, starting with the default view."""
+    views = [_view(view_id)]
+    if view_id < 0:
+        views += [v for v in _views() if v.id != views[0].id]
+    for view in views:
+        case = view.case()
+        for well in case.simulation_wells():
+            if well.name == well_name:
+                return view, case, well
+    case = views[0].case()
     raise ValueError(f"no simulation well {well_name!r} (wells: {[w.name for w in case.simulation_wells()]})")
 
 
@@ -833,13 +838,17 @@ def ri_create_sector_model(
     well_padding_cells: int = 2,
     lgr_padding_cells: int = 2,
     run_make_flux: bool = True,
+    additional_wells: Optional[List[str]] = None,
+    export_files: bool = True,
     view_id: int = -1,
 ) -> str:
     """Create a sector model around a simulation well for an OPM Flow run with USEFLUX (Create
     Sector Model on a simulation well). The sector is the main grid cells within margin_cells of
-    the well's connections laterally, over all layers, enlarged by well_padding_cells around any
-    other well its boundary would cut. It is shown as a polygon filter 'Sector <well>' in the view
-    and written as a FLUXNUM region; make_flux builds the FLUX boundary file from the case's run,
+    the connections of the well, and of any additional_wells, laterally, over all layers, enlarged
+    by well_padding_cells around any other well its boundary would cut. It is shown as a polygon
+    filter 'Sector <wells>' in the view, replacing that of an earlier sector around the same wells.
+    With export_files false nothing is written: the sector is only shown, to be exported by a later
+    call. Otherwise it is written as a FLUXNUM region; make_flux builds the FLUX boundary file from the case's run,
     recording the parent's ACTIONX triggers for replay; and the deck is copied with USEFLUX,
     FLUXTYPE and FLUXREG added, numerical aquifers outside the sector removed, and only the
     include files that change rewritten. If the well has Well LGRs (ri_create_well_lgr) they are
@@ -847,7 +856,7 @@ def ri_create_sector_model(
     Defaults: export_folder 'sector_<well>' next to the grid file; deck_file the DATA file next to
     the grid file; make_flux next to the OPM Flow executable of ResInsight's preferences, else in
     PATH. Run the sector with: flow <deck_file> from the export folder."""
-    if _allowed_dirs() and not export_folder:
+    if export_files and _allowed_dirs() and not export_folder:
         raise PermissionError(
             "ri_create_sector_model: give export_folder when RESINSIGHT_LIVE_ALLOWED_DIRS is set"
         )
@@ -869,13 +878,15 @@ def ri_create_sector_model(
         well_padding_cells=well_padding_cells,
         lgr_padding_cells=lgr_padding_cells,
         run_make_flux=run_make_flux,
+        additional_wells=additional_wells or [],
+        export_files=export_files,
     )
     lgrs = [n for n in res.lgr_name.split(",") if n]
     return _dumps(
         {
             "well": well_name,
             "deck_file": res.deck_file,
-            "flux_file": res.flux_file if run_make_flux else "",
+            "flux_file": res.flux_file if run_make_flux and export_files else "",
             "fluxnum_file": res.fluxnum_file,
             "cells": res.cell_count,
             "active_cells": res.active_cell_count,
