@@ -6,13 +6,16 @@ reservoir simulation runs without touching the GUI.
 
 - **Follow the user's session.** `ri_watch` reports what changed in the GUI since the last call
   (time step, cell result, camera, picked cells, cases or views opened). `ri_selected_cells` and
-  `ri_picked_cell_report` read the cells the user clicked. `ri_snapshot` returns an image of a
+  `ri_picked_cell_report` read the cells the user clicked in grid views; ResInsight's API has no
+  picks in geomechanical views, so `ri_geomech_element` takes the element Id or ijk shown in Result
+  Info and reads that cell's data and corners from the .vtu. `ri_snapshot` returns an image of a
   3D view.
 - **Query the model.** `ri_status`, `ri_overview`, `ri_view`, `ri_properties`,
   `ri_property_stats`, `ri_cell_values`, `ri_time_steps`, `ri_wells`, `ri_summary_cases`,
   `ri_summary_values`.
 - **Drive the view.** `ri_open`, `ri_create_view`, `ri_set_time_step`, `ri_set_cell_result`,
-  `ri_summary_plot`, and `ri_execute_command` for anything else in ResInsight's command API.
+  `ri_slice`, `ri_cell_filter`, `ri_property_filter`, `ri_legend_range`, `ri_intersection`, `ri_well_display`, `ri_camera`, `ri_look_at`,
+  `ri_surfaces`, `ri_remove`, `ri_summary_plot`, and `ri_execute_command` for anything else in ResInsight's command API.
 - **Build sector models around wells.** `ri_create_approximate_well_path` makes a well path
   (with MSW segments, laterals and valves) from a simulation well, `ri_create_well_lgr` refines
   the grid around it with amalgamated LGRs, and `ri_create_sector_model` exports a USEFLUX sector
@@ -23,6 +26,50 @@ reservoir simulation runs without touching the GUI.
 
 New users: start with [GETTING_STARTED.md](GETTING_STARTED.md).
 
+### Slices in the live view
+
+`ri_slice(slice_spec="j=44", view_id=0)` shows only that slice in the user's view, and turns the
+camera square onto it from the grid's own orientation (corner-point grids are seldom aligned with
+north); it works on geomechanical (VTK) views too. A range filter made over gRPC is not tied to its case and shows nothing, so `ri_slice`
+saves the project to a temporary file, writes the filter there and reopens it. Every view keeps
+its result and time step; the project then lives in the temporary file, so save it elsewhere from
+the GUI to keep it. `ri_camera("top")` or `ri_camera("0.76,0.65,-0.2")` (east, north, up) points a
+view without slicing; the direction is the line of sight (eye towards model), not the eye's
+offset. `ri_open` also takes a `.GRDECL` grid with its properties.
+
+`ri_cell_filter(i="19:32", j="9:17", k="27")` shows an IJK box (LGRs inside it included).
+`ri_property_filter("FilFraTh", 1e-6, 100)` shows only cells with the result in that range (e.g. fractured
+cells); `ri_legend_range(40, 92)` fixes the colour range, to compare views side by side.
+`ri_intersection(well="W01")` or `ri_intersection(points=[[x, y], ...])` adds a vertical section
+along a well track or plan polyline, to grid and geomechanical views alike; `hide_cells=True`
+leaves only the section. `ri_look_at(x, y, depth, direction, distance)` aims a view at a model
+point, accounting for each view's own display offset, so a grid view and a geomechanical view of
+the same run can be framed identically side by side. `ri_well_display` sets the pipe radius and
+shows a well's connected cells. Geomechanical sections are drawn only through hexahedral cells:
+polyhedral cells (fault or LGR face splits) are left out.
+
+### Surfaces and removing things
+
+Fracture surfaces (`<CASE>*.pvd` beside a grid) come in with the case. A new view from `ri_open`
+or `ri_create_view` shows only its own case's surfaces; `ri_surfaces(view_id, only="perf_14")`,
+`show=`, `hide=` or `own_case=True` change that per view (hidden surfaces draw no legend), and with
+no argument it lists them; `color_by="FractureWidth"` colours the shown surfaces by their own property. `ri_remove(case_ids=[3], surfaces="Reveal_outline")` takes cases and
+surfaces out of the project without closing it (case removal needs a ResInsight with
+`Case.close()`, 2026-11-20 or later). `closeProject` stays refused on an instance the plugin did
+not start. A `.pvd` surface follows the view by date: each step shows the last surface entry at or
+before it (ResInsight 2026-11-20 or later; older builds count entries).
+
+### Comparing runs in a summary plot
+
+`ri_open` loads a summary file alone (`.SMSPEC`, `.UNSMRY`, `.ESMRY`), with `name=` as its
+display name. A `.csv` with a `Date` column and columns such as `WBHP:F-1H[BARSA]` is written as
+an SMSPEC/UNSMRY pair under `~/.cache/resinsight-live/csv-summary/` and loaded the same way.
+`ri_summary_plot("WBHP:F-1H,WWIRFRAC:F-1H", summary_case_ids=[1, 2, 3], labels=["A", "B", "C"])`
+draws every case and vector in one plot in the plot window (different units on separate axes);
+`per_vector=True` gives one plot per vector with a colour per run, which reads better. A case
+that lacks a vector is left out of that plot and listed under `not_in_case`. The plots appear
+only while ResInsight's plot window is open.
+
 The plugin also ships the `resinsight-pictures` skill, which tells Claude how to choose slices,
 steps and cameras, and to read the images before describing them.
 
@@ -32,11 +79,35 @@ steps and cameras, and to read the images before describing them.
   (https://github.com/OPM/ResInsight/releases) should include it, but so far this plugin has only
   been tested with a source build on macOS; see
   [docs/building-resinsight-macos.md](docs/building-resinsight-macos.md).
+  The sector-model tools (`ri_create_approximate_well_path`, `ri_create_well_lgr`,
+  `ri_create_sector_model`) and some others (`ri_remove`, time steps of linked views, `.pvd`
+  surfaces at the view's time; see [FIXES_2026-11-20.md](FIXES_2026-11-20.md)) need ResInsight
+  scripting that is not in a release yet: branch `sector-well-lgr` of
+  https://github.com/vkip/ResInsight has all of it, tested on Linux.
 - **Python ≥ 3.11**, macOS or Linux. The launcher `bin/run-server` creates its own environment
   in `~/.cache/resinsight-live` on first start (about half a minute); later starts are instant.
 - **Matching `rips` version.** `rips` must have the same year.month version as ResInsight. The
   launcher installs the newest one; for an older ResInsight set `RIPS_VERSION`, e.g.
   `RIPS_VERSION=2026.6.1.1`.
+
+## Geomechanics
+
+`ri_open` also loads geomechanical cases (OPM Flow's VTK output `.pvd`, `.odb`, `.inp`), and
+`ri_set_cell_result` sets their results, e.g. `result_variable="SE:S1",
+result_type="ELEMENT_NODAL"`. `ri_properties`, `ri_property_stats` and `ri_cell_values` take the
+position as property type (`GEOMECH_ELEMENT_NODAL` by default, `GEOMECH_NODAL`, `GEOMECH_ELEMENT`, …)
+and give one value per element; `ri_time_steps` lists the step names. `ri_render` and `render.py` render
+them too: `ri_render(case=RUN, geomech=True, properties="SE:S1,POR-Bar", slice_spec="i=6")`, or
+`render.py RUN --geomech -p SE:S1`. Loading an EGRID also imports the `<CASE>*.pvd` surfaces beside it
+(fractures). This needs a ResInsight with
+[hnil/ResInsight `geomech-work`](https://github.com/hnil/ResInsight/tree/geomech-work) (until its
+pull requests are merged) and a `rips` built from the same source:
+
+    python3 -m venv ~/rips-dev && ~/rips-dev/bin/pip install "mcp>=2,<3" -e <ResInsight>/GrpcInterface/Python
+
+then `RESINSIGHT_LIVE_VENV=~/rips-dev` and `RESINSIGHT_EXECUTABLE=<build>/ResInsight.app/Contents/MacOS/ResInsight`
+in `~/.config/resinsight-live/env`. For OPM Flow, run with `--enable-vtk-output=true
+--vtk-write-geo-mech-nodal=true` so the pore pressure and the cells' IJK are in the files.
 
 ## Install
 

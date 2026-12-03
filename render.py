@@ -86,6 +86,8 @@ CAMERAS = {
     "oblique": (1.0, 1.2, -0.8),
 }
 SLICE_CAMERA = {"i": "side", "j": "front", "k": "top"}
+# where a geomechanical result is looked up when the property does not name a position
+GEOMECH_POSITIONS = ("ELEMENT_NODAL", "NODAL", "ELEMENT", "INTEGRATION_POINT")
 
 
 def find_grid(path: str) -> Path:
@@ -100,6 +102,20 @@ def find_grid(path: str) -> Path:
         if cand.exists():
             return cand
     raise ValueError(f"no .EGRID/.GRID next to {p}")
+
+
+def find_case(path: str, geomech: bool = False) -> tuple[Path, bool]:
+    """The grid to load, or a geomechanical .pvd: given directly, or the one beside the grid."""
+    p = Path(path).expanduser().resolve()
+    if p.suffix.lower() == ".pvd":
+        return p, True
+    grid = find_grid(path)
+    if not geomech:
+        return grid, False
+    pvd = grid.with_suffix(".pvd")
+    if not pvd.exists():
+        raise ValueError(f"no {pvd.name} beside {grid.name}; run OPM Flow with --enable-vtk-output=true")
+    return pvd, True
 
 
 def parse_steps(spec: str, n: int) -> list[int]:
@@ -133,11 +149,139 @@ def look_at(forward, dist: float) -> list[float]:
     return [*r, 0.0, *u, 0.0, -f[0], -f[1], -f[2], -dist, 0.0, 0.0, 0.0, 1.0]
 
 
-def add_slice(proj, case, slice_spec: str, tmp: Path):
+def look_at_point(forward, point, dist: float) -> list[float]:
+    """As look_at, but centred on a point of the view's display coordinates."""
+    m = look_at(forward, dist)
+    rows = (m[0:3], m[4:7], m[8:11])
+    f = [-c for c in m[8:11]]
+    eye = [point[a] - f[a] * dist for a in range(3)]
+    for r in range(3):
+        m[4 * r + 3] = -sum(rows[r][a] * eye[a] for a in range(3))
+    return m
+
+
+def slice_frame(case, axis: str, start: int, zscale: float):
+    """Centre of a slice in the view's display coordinates, and a distance that fits it.
+
+    Display coordinates are world coordinates (z up) less the centre of the case's bounding box,
+    with z stretched by the view's z scale.
+    """
+    a = "ijk".index(axis)
+    pts = [
+        (c.x, c.y, -c.z)
+        for c, info in zip(case.active_cell_centers(), case.cell_info_for_active_cells())
+        if (info.local_ijk.i, info.local_ijk.j, info.local_ijk.k)[a] == start - 1
+    ]
+    if not pts:
+        return None
+    # ResInsight's offset is the centre of the main grid's box, inactive cells included.
+    allc = [(c.x, c.y, -c.z) for c in case.grids()[0].cell_centers() if math.isfinite(c.x) and (c.x or c.y)]
+    origin = tuple((min(p[d] for p in allc) + max(p[d] for p in allc)) / 2 for d in range(3))
+    centre = [sum(p[d] for p in pts) / len(pts) - origin[d] for d in range(3)]
+    centre[2] *= zscale
+    span_h = max(math.hypot(p[0] - q[0], p[1] - q[1]) for p in pts[:: max(1, len(pts) // 200)] for q in pts[:: max(1, len(pts) // 200)])
+    span_v = (max(p[2] for p in pts) - min(p[2] for p in pts)) * zscale
+    return centre, 1.8 * max(span_h, span_v, 1.0)
+
+
+def vtk_slice_frame(pvd: str, axis: str, start: int, zscale: float):
+    """Centre, fitting distance and facing direction of a slice of a geomechanical VTK case.
+
+    Read from its first .vtu (cell "ijk", 0-based). ResInsight's geomechanical display origin is
+    the low corner of the model's box, with z up and stretched by the view's z scale.
+    """
+    root = Path(pvd)
+    m = re.search(r'file="([^"]+)"', root.read_text())
+    if not m:
+        return None
+    text = (root.parent / m.group(1)).read_text()
+
+    def array(name):
+        hit = re.search(r'Name="%s"[^>]*>(.*?)</DataArray>' % re.escape(name), text, re.S)
+        return hit.group(1).split() if hit else None
+
+    xyz, ijk, conn = array("Coordinates"), array("ijk"), array("connectivity")
+    if not (xyz and ijk and conn):
+        return None
+    xyz = [float(v) for v in xyz]
+    a = "ijk".index(axis)
+    cells = [c for c in range(len(ijk) // 3) if int(float(ijk[3 * c + a])) == start - 1]
+    if not cells:
+        return None
+    pts = [int(conn[8 * c + k]) for c in cells for k in range(8)]
+    lo = (min(xyz[0::3]), min(xyz[1::3]), -max(xyz[2::3]))
+    p3 = [(xyz[3 * p] - lo[0], xyz[3 * p + 1] - lo[1], (-xyz[3 * p + 2] - lo[2]) * zscale) for p in pts]
+    centre = [sum(q[d] for q in p3) / len(p3) for d in range(3)]
+    span = max(max(q[d] for q in p3) - min(q[d] for q in p3) for d in range(3))
+    if axis == "k":
+        return centre, 1.8 * span, CAMERAS["top"]
+    mx, my = centre[0], centre[1]
+    sxx = sum((q[0] - mx) ** 2 for q in p3)
+    syy = sum((q[1] - my) ** 2 for q in p3)
+    sxy = sum((q[0] - mx) * (q[1] - my) for q in p3)
+    theta = 0.5 * math.atan2(2 * sxy, sxx - syy)
+    fx, fy = -math.sin(theta), math.cos(theta)
+    if fy < 0:
+        fx, fy = -fx, -fy
+    return centre, 1.8 * span, (fx, fy, -0.12)
+
+
+def camera_direction(camera) -> tuple[float, float, float]:
+    """A name from CAMERAS, a direction tuple, or 'x,y,z' (east, north, up)."""
+    if isinstance(camera, (tuple, list)):
+        return tuple(float(c) for c in camera)
+    if camera in CAMERAS:
+        return CAMERAS[camera]
+    try:
+        parts = [float(c) for c in str(camera).split(",")]
+    except ValueError:
+        parts = []
+    if len(parts) != 3 or not any(parts):
+        raise ValueError(f"bad camera '{camera}': use {', '.join(CAMERAS)} or x,y,z")
+    return tuple(parts)
+
+
+def slice_direction(case, axis: str, start: int) -> tuple[float, float, float]:
+    """Look square onto an i- or j-slice, from the grid's own orientation.
+
+    Corner-point grids are seldom aligned with north, so a fixed camera can see a slice edge-on.
+    The slice's trend is the principal axis of its active cell centres.
+    """
+    if axis == "k":
+        return CAMERAS["top"]
+    a = "ij".index(axis)
+    pts = [
+        (c.x, c.y)
+        for c, info in zip(case.active_cell_centers(), case.cell_info_for_active_cells())
+        if (info.local_ijk.i, info.local_ijk.j)[a] == start - 1
+    ]
+    if len(pts) < 2:
+        return CAMERAS[SLICE_CAMERA[axis]]
+    mx = sum(p[0] for p in pts) / len(pts)
+    my = sum(p[1] for p in pts) / len(pts)
+    sxx = sum((p[0] - mx) ** 2 for p in pts)
+    syy = sum((p[1] - my) ** 2 for p in pts)
+    sxy = sum((p[0] - mx) * (p[1] - my) for p in pts)
+    theta = 0.5 * math.atan2(2 * sxy, sxx - syy)
+    fx, fy = -math.sin(theta), math.cos(theta)  # normal to the trend
+    if fy < 0 or (fy == 0 and fx < 0):
+        fx, fy = -fx, -fy
+    return (fx, fy, -0.15)
+
+
+def grid_dimensions(case, geomech: bool) -> tuple[int, int, int]:
+    if not geomech:
+        dims = case.grids()[0].dimensions()
+        return dims.i, dims.j, dims.k
+    ijk = [(c.local_ijk.i, c.local_ijk.j, c.local_ijk.k) for c in case.cell_info_for_active_cells()]
+    return tuple(max(v[a] for v in ijk) + 1 for a in range(3))
+
+
+def add_slice(proj, case, slice_spec: str, tmp: Path, geomech: bool = False):
     """Range filters cannot be created over gRPC, so write one into a saved project and reopen it."""
     axis, start, count = parse_slice(slice_spec)
-    dims = case.grids()[0].dimensions()
-    rng = {"i": (1, dims.i), "j": (1, dims.j), "k": (1, dims.k)}
+    ni, nj, nk = grid_dimensions(case, geomech)
+    rng = {"i": (1, ni), "j": (1, nj), "k": (1, nk)}
     rng[axis] = (start, count)
     rsp = tmp / "sliced.rsp"
     proj.save(str(rsp))
@@ -156,7 +300,7 @@ def add_slice(proj, case, slice_spec: str, tmp: Path):
     )
     rsp.write_text(text.replace("<CellFilters/>", xml))
     proj.open(str(rsp))
-    return proj.cases()[0], axis
+    return (proj.descendants(rips.GeoMechCase)[0] if geomech else proj.cases()[0]), axis
 
 
 def result_type(case, prop: str) -> str:
@@ -167,6 +311,16 @@ def result_type(case, prop: str) -> str:
         except rips.RipsError:  # raised for result types the case has none of
             continue
     raise ValueError(f"property {prop} not in case; use --list to see what is available")
+
+
+def geomech_result(case, prop: str) -> tuple[str, str, str]:
+    """'SE:S1', 'POR-Bar' or 'NODAL/POR-Bar' -> (position, field, component)."""
+    position, _, name = prop.rpartition("/")
+    for pos in [position.upper()] if position else GEOMECH_POSITIONS:
+        if name in case.available_properties("GEOMECH_" + pos):
+            field, _, component = name.partition(":")
+            return pos, field, component
+    raise ValueError(f"{prop} not in the geomechanical case; use --list to see what is available")
 
 
 def move_export(tmp: Path, dest: Path) -> Path:
@@ -187,7 +341,7 @@ def snapshot(obj, tmp: Path, size) -> None:
         obj.export_snapshot(export_folder=str(tmp))
 
 
-def render_views(case, props, steps_spec, zscale, camera, label, out: Path, tmp: Path, size) -> list[Path]:
+def render_views(case, props, steps_spec, zscale, camera, label, out: Path, tmp: Path, size=(-1, -1)) -> list[Path]:
     written = []
     times = case.time_steps()
     views = case.views()
@@ -196,7 +350,7 @@ def render_views(case, props, steps_spec, zscale, camera, label, out: Path, tmp:
         if zscale:
             view.grid_z_scale = zscale
         if camera:
-            view.camera_matrix = look_at(CAMERAS[camera], -view.camera_matrix[11] * 1.1)
+            view.camera_matrix = look_at(camera_direction(camera), -view.camera_matrix[11] * 1.1)
         if zscale or camera:
             view.update()
         current = view.cell_result()
@@ -210,6 +364,34 @@ def render_views(case, props, steps_spec, zscale, camera, label, out: Path, tmp:
                 d = times[step]
                 tag = f"_view{vi}" if len(views) > 1 else ""
                 name = f"{case.name}{tag}{label}_{prop}_step{step:03d}_{d.year:04d}-{d.month:02d}-{d.day:02d}.png"
+                snapshot(view, tmp, size)
+                written.append(move_export(tmp, out / name))
+    return written
+
+
+def render_geomech_views(case, props, steps_spec, zscale, camera, label, out: Path, tmp: Path, size=(-1, -1)) -> list[Path]:
+    written = []
+    names = case.time_step_names()
+    views = case.views()
+    for vi, view in enumerate(views):
+        if zscale:
+            view.grid_z_scale = zscale
+        if camera:
+            view.camera_matrix = look_at(camera_direction(camera), -view.camera_matrix[11] * 1.1)
+        if zscale or camera:
+            view.update()
+        for prop in props:
+            position, field, component = geomech_result(case, prop)
+            result = view.cell_result()
+            result.result_position_type = position
+            result.result_field_name = field
+            result.result_component_name = component
+            result.update()
+            for step in parse_steps(steps_spec, len(names)):
+                view.set_time_step(step)
+                tag = f"_view{vi}" if len(views) > 1 else ""
+                prop_tag = f"{field}-{component}" if component else field
+                name = f"{case.name}{tag}{label}_{prop_tag}_step{step:03d}.png"
                 snapshot(view, tmp, size)
                 written.append(move_export(tmp, out / name))
     return written
@@ -248,6 +430,22 @@ def render_summary(proj, grid: Path, vectors, out: Path, tmp: Path, size) -> lis
         snapshot(page, tmp, size)
         written.append(move_export(tmp, out / f"{grid.stem}_{vec.replace(':', '_')}.png"))
     return written
+
+
+def describe_geomech(case, proj, pvd: Path) -> str:
+    ni, nj, nk = grid_dimensions(case, True)
+    lines = [f"geomechanical case {case.name}  ({pvd})"]
+    lines.append(f"  elements: {case.cell_count().active_cell_count}, IJK {ni} x {nj} x {nk}")
+    for i, name in enumerate(case.time_step_names()):
+        lines.append(f"  step {i}: {name}")
+    for pos in GEOMECH_POSITIONS:
+        lines.append(f"  {pos}: {' '.join(sorted(case.available_properties('GEOMECH_' + pos)))}")
+    try:
+        addrs = sorted(summary_case(proj, pvd).available_addresses().values)
+        lines.append(f"  summary: {len(addrs)} vectors")
+    except ValueError:
+        lines.append("  summary: none")
+    return "\n".join(lines)
 
 
 def describe(case, proj, grid: Path) -> str:
@@ -295,9 +493,12 @@ def render(
     list_only: bool = False,
     attach: bool = False,
     exe: str = "",
+    geomech: bool = False,
 ):
     """Returns the written PNG paths, or the case description when list_only."""
-    grid = find_grid(case_path)
+    grid, geomech = find_case(case_path, geomech)
+    if geomech and template:
+        raise ValueError("templates are not supported for geomechanical cases")
     if camera and camera not in CAMERAS:
         raise ValueError(f"camera must be one of {sorted(CAMERAS)}")
     if attach:
@@ -319,11 +520,15 @@ def render(
             proj.open(str(Path(template).expanduser().resolve()))
             case = proj.cases()[0]
             case.replace(str(grid))
+        elif geomech:
+            case = proj.load_case(str(grid))  # opens with a view of its own
+            if case is None or not hasattr(case, "time_step_names"):
+                raise RuntimeError("this ResInsight/rips cannot script geomechanical cases (needs a 2026.9+ build)")
         else:
             case = proj.load_case(str(grid))
             case.create_view()
         if list_only:
-            return describe(case, proj, grid)
+            return describe_geomech(case, proj, grid) if geomech else describe(case, proj, grid)
         if not out:
             raise ValueError("an output directory is required")
 
@@ -333,16 +538,20 @@ def render(
         tmp.mkdir(exist_ok=True)
         label = ""
         if slice_spec:
-            case, axis = add_slice(proj, case, slice_spec, tmp)
-            camera = camera or SLICE_CAMERA[axis]
+            case, axis = add_slice(proj, case, slice_spec, tmp, geomech)
+            if not camera:
+                camera = SLICE_CAMERA[axis] if geomech else slice_direction(case, axis, parse_slice(slice_spec)[1])
             label = "_" + slice_spec.replace("=", "").replace(":", "-")
         elif not template:
             camera = camera or "oblique"
 
         props = [p.strip() for p in properties.split(",") if p.strip()]
-        if not props and not template:
-            props = ["PRESSURE"]
-        written = render_views(case, props, steps, zscale, camera, label, out_dir, tmp, (w, h))
+        if geomech:
+            written = render_geomech_views(case, props or ["U:U3"], steps, zscale, camera, label, out_dir, tmp, (w, h))
+        else:
+            if not props and not template:
+                props = ["PRESSURE"]
+            written = render_views(case, props, steps, zscale, camera, label, out_dir, tmp, (w, h))
         vecs = [v.strip() for v in vectors.split(",") if v.strip()]
         if vecs:
             written += render_summary(proj, grid, vecs, out_dir, tmp, (w, h))
@@ -355,9 +564,13 @@ def render(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("case", help="run directory, .DATA, or .EGRID")
+    ap.add_argument("case", help="run directory, .DATA, .EGRID, or a geomechanical .pvd")
     ap.add_argument("-o", "--out", help="output directory for the PNGs")
-    ap.add_argument("-p", "--properties", default="", help="comma list, e.g. PRESSURE,TEMP")
+    ap.add_argument(
+        "-p", "--properties", default="",
+        help="comma list, e.g. PRESSURE,TEMP; geomechanical: SE:S1,POR-Bar or NODAL/POR-Bar",
+    )
+    ap.add_argument("-g", "--geomech", action="store_true", help="render the run's geomechanical .pvd beside the grid")
     ap.add_argument("-s", "--steps", default="first,last", help="'all', or indices/first/last, e.g. 0,5,last")
     ap.add_argument("-v", "--vectors", default="", help="summary vectors, e.g. WBHP:B-3H,FOPR")
     ap.add_argument("--slice", default="", help="one IJK slice, 1-based: j=6, or k=10:14 for a slab")
@@ -372,7 +585,7 @@ def main() -> None:
     try:
         result = render(
             a.case, a.out or "", a.properties, a.steps, a.vectors, a.slice, a.camera,
-            a.zscale, a.template or "", a.size, a.list, a.attach, a.exe,
+            a.zscale, a.template or "", a.size, a.list, a.attach, a.exe, a.geomech,
         )
     except (ValueError, RuntimeError, rips.RipsError) as exc:
         sys.exit(f"error: {exc}")
